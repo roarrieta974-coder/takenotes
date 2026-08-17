@@ -1,0 +1,1123 @@
+import React, { useState, useEffect, useRef, useCallback } from "react";
+import {
+  Pen, Eraser, Highlighter, Undo2, Trash2, Plus, ChevronLeft, ChevronRight,
+  Type, BookOpen, X, Sparkles, Loader2, ArrowLeft, Check, GripVertical, Minus
+} from "lucide-react";
+
+/* ---------- design tokens ----------
+  Chrome: graphite/ink workspace (#20222A / #2B2E38) — a drafting-table feel.
+  Canvas: warm paper (#FBF8F2) so the page itself reads as paper, not UI.
+  Accent: fountain-pen indigo (#3D5AFE muted to #4C5FD5) for primary actions.
+  Warm accent: marginalia amber (#D98E3B) for the AI/convert action — like a
+  correction pen in the margin.
+  Type: system sans for chrome (utility), a serif (Source Serif-ish stack) for
+  the library/titles, and a handful of real handwriting fonts as OUTPUT choices.
+------------------------------------- */
+
+const INK_COLORS = [
+  { id: "charcoal", label: "Charcoal", hex: "#232529" },
+  { id: "indigo", label: "Indigo", hex: "#3448C5" },
+  { id: "crimson", label: "Crimson", hex: "#B23A48" },
+  { id: "forest", label: "Forest", hex: "#2F6B4F" },
+];
+
+const HILITE_COLORS = [
+  { id: "amber", label: "Amber", hex: "#F2B705" },
+  { id: "mint", label: "Mint", hex: "#5FD6A0" },
+  { id: "rose", label: "Rose", hex: "#F28FB2" },
+];
+
+const PEN_SIZES = [
+  { id: "thin", label: "Fino", value: 2.2 },
+  { id: "medium", label: "Medio", value: 4 },
+  { id: "thick", label: "Grueso", value: 7 },
+];
+
+const OUTPUT_FONTS = [
+  { id: "hand1", label: "Manuscrita", family: "'Caveat', cursive", gfont: "Caveat:wght@500;700" },
+  { id: "hand2", label: "Cuaderno", family: "'Patrick Hand', cursive", gfont: "Patrick+Hand" },
+  { id: "hand3", label: "Trazo suave", family: "'Architects Daughter', cursive", gfont: "Architects+Daughter" },
+  { id: "sans", label: "Sans limpia", family: "'Inter', system-ui, sans-serif", gfont: "Inter:wght@400;600" },
+  { id: "serif", label: "Serif académica", family: "Georgia, 'Times New Roman', serif", gfont: null },
+  { id: "mono", label: "Monoespaciada", family: "'Courier New', monospace", gfont: null },
+];
+
+const PAGE_W = 1240;
+const PAGE_H = 1754;
+
+function uid() {
+  return Math.random().toString(36).slice(2, 10) + Date.now().toString(36);
+}
+
+function loadGoogleFonts() {
+  const families = OUTPUT_FONTS.filter((f) => f.gfont).map((f) => f.gfont).join("&family=");
+  const href = `https://fonts.googleapis.com/css2?family=${families}&display=swap`;
+  if (document.querySelector(`link[href="${href}"]`)) return;
+  const link = document.createElement("link");
+  link.rel = "stylesheet";
+  link.href = href;
+  document.head.appendChild(link);
+}
+
+async function transcribeImage(dataUrl) {
+  const base64 = dataUrl.split(",")[1];
+  const response = await fetch("https://api.anthropic.com/v1/messages", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "claude-sonnet-4-6",
+      max_tokens: 1000,
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "image", source: { type: "base64", media_type: "image/png", data: base64 } },
+            {
+              type: "text",
+              text:
+                "Transcribe the handwritten text visible in this image as accurately as possible, preserving line breaks. Output ONLY the transcribed text with no commentary, no markdown, no quotes around it. If there is no legible handwriting, output exactly: [No se detectó texto]",
+            },
+          ],
+        },
+      ],
+    }),
+  });
+  const data = await response.json();
+  const text = (data.content || [])
+    .map((b) => (b.type === "text" ? b.text : ""))
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+  return text || "[No se detectó texto]";
+}
+
+/* ---------------- storage helpers ---------------- */
+
+async function safeGet(key) {
+  try {
+    const r = await window.storage.get(key, false);
+    return r ? JSON.parse(r.value) : null;
+  } catch {
+    return null;
+  }
+}
+async function safeSet(key, value) {
+  try {
+    await window.storage.set(key, JSON.stringify(value), false);
+    return true;
+  } catch {
+    return false;
+  }
+}
+async function safeDelete(key) {
+  try {
+    await window.storage.delete(key, false);
+  } catch {}
+}
+
+/* =========================================================
+   MAIN APP
+========================================================= */
+export default function App() {
+  const [view, setView] = useState("loading"); // loading | library | editor
+  const [index, setIndex] = useState([]); // [{id, name, updatedAt, pageCount}]
+  const [activeNotebook, setActiveNotebook] = useState(null); // full notebook object
+  const [pageIdx, setPageIdx] = useState(0);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    loadGoogleFonts();
+    (async () => {
+      const idx = await safeGet("notebooks-index");
+      setIndex(idx || []);
+      setView("library");
+    })();
+  }, []);
+
+  const persistIndex = useCallback(async (next) => {
+    setIndex(next);
+    await safeSet("notebooks-index", next);
+  }, []);
+
+  const openNotebook = useCallback(async (id) => {
+    setView("loading");
+    const nb = await safeGet(`notebook:${id}`);
+    if (nb) {
+      setActiveNotebook(nb);
+      setPageIdx(0);
+      setView("editor");
+    } else {
+      setView("library");
+    }
+  }, []);
+
+  const createNotebook = useCallback(
+    async (name) => {
+      const id = uid();
+      const nb = {
+        id,
+        name: name || "Cuaderno sin título",
+        pages: [{ id: uid(), elements: [] }],
+      };
+      await safeSet(`notebook:${id}`, nb);
+      const next = [
+        { id, name: nb.name, updatedAt: Date.now(), pageCount: 1 },
+        ...index,
+      ];
+      await persistIndex(next);
+      setActiveNotebook(nb);
+      setPageIdx(0);
+      setView("editor");
+    },
+    [index, persistIndex]
+  );
+
+  const deleteNotebook = useCallback(
+    async (id) => {
+      await safeDelete(`notebook:${id}`);
+      const next = index.filter((n) => n.id !== id);
+      await persistIndex(next);
+    },
+    [index, persistIndex]
+  );
+
+  const saveNotebook = useCallback(
+    async (nb) => {
+      setSaving(true);
+      await safeSet(`notebook:${nb.id}`, nb);
+      const next = index.map((n) =>
+        n.id === nb.id
+          ? { ...n, name: nb.name, updatedAt: Date.now(), pageCount: nb.pages.length }
+          : n
+      );
+      await safeSet("notebooks-index", next);
+      setIndex(next);
+      setSaving(false);
+    },
+    [index]
+  );
+
+  if (view === "loading") {
+    return (
+      <div style={s.loadingScreen}>
+        <Loader2 size={28} className="spin" style={{ animation: "spin 1s linear infinite" }} />
+        <style>{`@keyframes spin{to{transform:rotate(360deg)}}`}</style>
+      </div>
+    );
+  }
+
+  if (view === "library") {
+    return (
+      <Library
+        index={index}
+        onOpen={openNotebook}
+        onCreate={createNotebook}
+        onDelete={deleteNotebook}
+      />
+    );
+  }
+
+  return (
+    <Editor
+      notebook={activeNotebook}
+      setNotebook={setActiveNotebook}
+      pageIdx={pageIdx}
+      setPageIdx={setPageIdx}
+      onBack={() => setView("library")}
+      onSave={saveNotebook}
+      saving={saving}
+    />
+  );
+}
+
+/* =========================================================
+   LIBRARY VIEW
+========================================================= */
+function Library({ index, onOpen, onCreate, onDelete }) {
+  const [confirmId, setConfirmId] = useState(null);
+
+  return (
+    <div style={s.libraryRoot}>
+      <style>{fontFace}</style>
+      <header style={s.libHeader}>
+        <div>
+          <div style={s.libEyebrow}>APUNTES</div>
+          <h1 style={s.libTitle}>Tus cuadernos</h1>
+        </div>
+        <button style={s.newBtn} onClick={() => onCreate("Cuaderno sin título")}>
+          <Plus size={18} /> Nuevo cuaderno
+        </button>
+      </header>
+
+      {index.length === 0 ? (
+        <div style={s.emptyState}>
+          <BookOpen size={40} strokeWidth={1.3} color="#7c7f8c" />
+          <p style={s.emptyText}>
+            Todavía no tienes cuadernos. Crea uno y empieza a escribir con tu lápiz.
+          </p>
+          <button style={s.newBtn} onClick={() => onCreate("Cuaderno sin título")}>
+            <Plus size={18} /> Crear mi primer cuaderno
+          </button>
+        </div>
+      ) : (
+        <div style={s.grid}>
+          {index
+            .slice()
+            .sort((a, b) => b.updatedAt - a.updatedAt)
+            .map((n) => (
+              <div key={n.id} style={s.card} onClick={() => onOpen(n.id)}>
+                <div style={s.cardCover}>
+                  <div style={s.coverLines}>
+                    {Array.from({ length: 6 }).map((_, i) => (
+                      <div key={i} style={s.coverLine} />
+                    ))}
+                  </div>
+                  <div style={s.coverSpine} />
+                </div>
+                <div style={s.cardMeta}>
+                  <div style={s.cardName}>{n.name}</div>
+                  <div style={s.cardSub}>
+                    {n.pageCount} {n.pageCount === 1 ? "página" : "páginas"} · {timeAgo(n.updatedAt)}
+                  </div>
+                </div>
+                <button
+                  style={s.cardDelete}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setConfirmId(n.id);
+                  }}
+                  aria-label="Eliminar"
+                >
+                  <Trash2 size={15} />
+                </button>
+              </div>
+            ))}
+        </div>
+      )}
+
+      {confirmId && (
+        <div style={s.modalOverlay} onClick={() => setConfirmId(null)}>
+          <div style={s.modalCard} onClick={(e) => e.stopPropagation()}>
+            <h3 style={s.modalTitle}>¿Eliminar este cuaderno?</h3>
+            <p style={s.modalBody}>Esta acción no se puede deshacer.</p>
+            <div style={s.modalActions}>
+              <button style={s.modalBtnGhost} onClick={() => setConfirmId(null)}>
+                Cancelar
+              </button>
+              <button
+                style={s.modalBtnDanger}
+                onClick={() => {
+                  onDelete(confirmId);
+                  setConfirmId(null);
+                }}
+              >
+                Eliminar
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function timeAgo(ts) {
+  const diff = Date.now() - ts;
+  const min = Math.floor(diff / 60000);
+  if (min < 1) return "ahora mismo";
+  if (min < 60) return `hace ${min} min`;
+  const hr = Math.floor(min / 60);
+  if (hr < 24) return `hace ${hr} h`;
+  const day = Math.floor(hr / 24);
+  return `hace ${day} d`;
+}
+
+/* =========================================================
+   EDITOR VIEW
+========================================================= */
+function Editor({ notebook, setNotebook, pageIdx, setPageIdx, onBack, onSave, saving }) {
+  const [tool, setTool] = useState("pen"); // pen | eraser | highlighter | text
+  const [inkColor, setInkColor] = useState(INK_COLORS[0].hex);
+  const [hiliteColor, setHiliteColor] = useState(HILITE_COLORS[0].hex);
+  const [penSize, setPenSize] = useState(PEN_SIZES[1].value);
+  const [convertOpen, setConvertOpen] = useState(false);
+  const [converting, setConverting] = useState(false);
+  const [transcript, setTranscript] = useState("");
+  const [selectedFont, setSelectedFont] = useState(OUTPUT_FONTS[0]);
+  const [nameEditing, setNameEditing] = useState(false);
+  const [nameDraft, setNameDraft] = useState(notebook.name);
+
+  const canvasRef = useRef(null);
+  const ctxRef = useRef(null);
+  const drawingRef = useRef(false);
+  const currentStrokeRef = useRef(null);
+  const lastPointRef = useRef(null);
+  const saveTimer = useRef(null);
+
+  const page = notebook.pages[pageIdx];
+
+  const scheduleSave = useCallback(
+    (nb) => {
+      if (saveTimer.current) clearTimeout(saveTimer.current);
+      saveTimer.current = setTimeout(() => onSave(nb), 500);
+    },
+    [onSave]
+  );
+
+  const updateNotebook = useCallback(
+    (mutator) => {
+      setNotebook((prev) => {
+        const next = { ...prev, pages: prev.pages.map((p) => ({ ...p })) };
+        mutator(next);
+        scheduleSave(next);
+        return next;
+      });
+    },
+    [setNotebook, scheduleSave]
+  );
+
+  /* ---- canvas render ---- */
+  const redraw = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    ctx.clearRect(0, 0, PAGE_W, PAGE_H);
+    for (const el of page.elements) {
+      if (el.type !== "stroke") continue;
+      drawStroke(ctx, el);
+    }
+  }, [page]);
+
+  useEffect(() => {
+    redraw();
+  }, [redraw, pageIdx]);
+
+  function drawStroke(ctx, stroke) {
+    if (stroke.points.length < 2) return;
+    ctx.globalCompositeOperation = stroke.tool === "eraser" ? "destination-out" : "source-over";
+    ctx.globalAlpha = stroke.tool === "highlighter" ? 0.38 : 1;
+    ctx.strokeStyle = stroke.color;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    for (let i = 1; i < stroke.points.length; i++) {
+      const p0 = stroke.points[i - 1];
+      const p1 = stroke.points[i];
+      const w =
+        stroke.tool === "highlighter"
+          ? stroke.size * 3.2
+          : stroke.size * (0.55 + (p1.pressure || 0.5) * 0.9);
+      ctx.lineWidth = w;
+      ctx.beginPath();
+      ctx.moveTo(p0.x, p0.y);
+      ctx.lineTo(p1.x, p1.y);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+  }
+
+  function getPagePoint(e) {
+    const canvas = canvasRef.current;
+    const rect = canvas.getBoundingClientRect();
+    const x = ((e.clientX - rect.left) / rect.width) * PAGE_W;
+    const y = ((e.clientY - rect.top) / rect.height) * PAGE_H;
+    const pressure = e.pressure && e.pressure > 0 ? e.pressure : 0.5;
+    return { x, y, pressure };
+  }
+
+  function handlePointerDown(e) {
+    if (tool === "text") return;
+    e.target.setPointerCapture(e.pointerId);
+    const pt = getPagePoint(e);
+    drawingRef.current = true;
+    const strokeTool = tool;
+    const color = strokeTool === "highlighter" ? hiliteColor : inkColor;
+    currentStrokeRef.current = {
+      id: uid(),
+      type: "stroke",
+      tool: strokeTool,
+      color,
+      size: penSize,
+      points: [pt],
+    };
+    lastPointRef.current = pt;
+  }
+
+  function handlePointerMove(e) {
+    if (!drawingRef.current) return;
+    const pt = getPagePoint(e);
+    const stroke = currentStrokeRef.current;
+    stroke.points.push(pt);
+    const ctx = canvasRef.current.getContext("2d");
+    const prev = lastPointRef.current;
+    ctx.globalCompositeOperation = stroke.tool === "eraser" ? "destination-out" : "source-over";
+    ctx.globalAlpha = stroke.tool === "highlighter" ? 0.38 : 1;
+    ctx.strokeStyle = stroke.color;
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    const w =
+      stroke.tool === "highlighter" ? stroke.size * 3.2 : stroke.size * (0.55 + (pt.pressure || 0.5) * 0.9);
+    ctx.lineWidth = w;
+    ctx.beginPath();
+    ctx.moveTo(prev.x, prev.y);
+    ctx.lineTo(pt.x, pt.y);
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+    ctx.globalCompositeOperation = "source-over";
+    lastPointRef.current = pt;
+  }
+
+  function handlePointerUp() {
+    if (!drawingRef.current) return;
+    drawingRef.current = false;
+    const stroke = currentStrokeRef.current;
+    currentStrokeRef.current = null;
+    if (stroke.points.length < 2) return;
+    updateNotebook((nb) => {
+      nb.pages[pageIdx].elements = [...nb.pages[pageIdx].elements, stroke];
+    });
+  }
+
+  function undo() {
+    updateNotebook((nb) => {
+      const els = nb.pages[pageIdx].elements;
+      nb.pages[pageIdx].elements = els.slice(0, -1);
+    });
+    setTimeout(redraw, 0);
+  }
+
+  function clearPage() {
+    updateNotebook((nb) => {
+      nb.pages[pageIdx].elements = [];
+    });
+    setTimeout(redraw, 0);
+  }
+
+  function addPage() {
+    updateNotebook((nb) => {
+      nb.pages = [...nb.pages, { id: uid(), elements: [] }];
+    });
+    setPageIdx(notebook.pages.length);
+  }
+
+  function goPage(delta) {
+    const next = pageIdx + delta;
+    if (next < 0 || next >= notebook.pages.length) return;
+    setPageIdx(next);
+  }
+
+  function commitName() {
+    const name = nameDraft.trim() || "Cuaderno sin título";
+    updateNotebook((nb) => {
+      nb.name = name;
+    });
+    setNameEditing(false);
+  }
+
+  async function handleConvert() {
+    setConvertOpen(true);
+    setConverting(true);
+    setTranscript("");
+    try {
+      const dataUrl = canvasRef.current.toDataURL("image/png");
+      const text = await transcribeImage(dataUrl);
+      setTranscript(text);
+    } catch (err) {
+      setTranscript("No se pudo transcribir. Inténtalo de nuevo.");
+    } finally {
+      setConverting(false);
+    }
+  }
+
+  function insertTextElement() {
+    const el = {
+      id: uid(),
+      type: "text",
+      x: 90,
+      y: 120 + page.elements.filter((e) => e.type === "text").length * 70,
+      text: transcript,
+      font: selectedFont.family,
+      color: "#232529",
+      size: 34,
+    };
+    updateNotebook((nb) => {
+      nb.pages[pageIdx].elements = [...nb.pages[pageIdx].elements, el];
+    });
+    setConvertOpen(false);
+  }
+
+  return (
+    <div style={s.editorRoot}>
+      <style>{fontFace}</style>
+      {/* top bar */}
+      <div style={s.topBar}>
+        <button style={s.iconBtn} onClick={onBack} aria-label="Volver">
+          <ArrowLeft size={18} />
+        </button>
+        {nameEditing ? (
+          <input
+            autoFocus
+            style={s.nameInput}
+            value={nameDraft}
+            onChange={(e) => setNameDraft(e.target.value)}
+            onBlur={commitName}
+            onKeyDown={(e) => e.key === "Enter" && commitName()}
+          />
+        ) : (
+          <div style={s.notebookName} onClick={() => setNameEditing(true)}>
+            {notebook.name}
+          </div>
+        )}
+        <div style={s.topBarRight}>
+          {saving && <span style={s.savingTag}>Guardando…</span>}
+          <span style={s.pageTag}>
+            Página {pageIdx + 1} / {notebook.pages.length}
+          </span>
+        </div>
+      </div>
+
+      <div style={s.workspace}>
+        {/* left toolbar */}
+        <div style={s.toolbar}>
+          <ToolButton active={tool === "pen"} onClick={() => setTool("pen")} icon={<Pen size={18} />} label="Lápiz" />
+          <ToolButton
+            active={tool === "highlighter"}
+            onClick={() => setTool("highlighter")}
+            icon={<Highlighter size={18} />}
+            label="Subrayador"
+          />
+          <ToolButton
+            active={tool === "eraser"}
+            onClick={() => setTool("eraser")}
+            icon={<Eraser size={18} />}
+            label="Borrador"
+          />
+
+          <div style={s.toolDivider} />
+
+          {tool !== "eraser" && (
+            <>
+              <div style={s.colorRow}>
+                {(tool === "highlighter" ? HILITE_COLORS : INK_COLORS).map((c) => (
+                  <button
+                    key={c.id}
+                    onClick={() => (tool === "highlighter" ? setHiliteColor(c.hex) : setInkColor(c.hex))}
+                    style={{
+                      ...s.colorDot,
+                      background: c.hex,
+                      outline:
+                        (tool === "highlighter" ? hiliteColor : inkColor) === c.hex
+                          ? "2px solid #fff"
+                          : "2px solid transparent",
+                      boxShadow:
+                        (tool === "highlighter" ? hiliteColor : inkColor) === c.hex
+                          ? "0 0 0 2px #3448C5"
+                          : "none",
+                    }}
+                    aria-label={c.label}
+                  />
+                ))}
+              </div>
+              <div style={s.toolDivider} />
+              <div style={s.sizeRow}>
+                {PEN_SIZES.map((sz) => (
+                  <button
+                    key={sz.id}
+                    onClick={() => setPenSize(sz.value)}
+                    style={{ ...s.sizeBtn, background: penSize === sz.value ? "#3448C5" : "transparent" }}
+                    aria-label={sz.label}
+                  >
+                    <div
+                      style={{
+                        width: Math.max(4, sz.value),
+                        height: Math.max(4, sz.value),
+                        borderRadius: "50%",
+                        background: penSize === sz.value ? "#fff" : "#c7c9d4",
+                      }}
+                    />
+                  </button>
+                ))}
+              </div>
+            </>
+          )}
+
+          <div style={s.toolDivider} />
+          <ToolButton onClick={undo} icon={<Undo2 size={18} />} label="Deshacer" />
+          <ToolButton onClick={clearPage} icon={<Trash2 size={18} />} label="Borrar todo" />
+
+          <div style={{ flex: 1 }} />
+
+          <button style={s.convertBtn} onClick={handleConvert}>
+            <Sparkles size={16} />
+            <span>Pasar a texto</span>
+          </button>
+        </div>
+
+        {/* page canvas */}
+        <div style={s.canvasArea}>
+          <div style={s.pageWrap}>
+            <canvas
+              ref={canvasRef}
+              width={PAGE_W}
+              height={PAGE_H}
+              style={s.canvas}
+              onPointerDown={handlePointerDown}
+              onPointerMove={handlePointerMove}
+              onPointerUp={handlePointerUp}
+              onPointerLeave={handlePointerUp}
+            />
+            {page.elements
+              .filter((e) => e.type === "text")
+              .map((t) => (
+                <div
+                  key={t.id}
+                  style={{
+                    position: "absolute",
+                    left: `${(t.x / PAGE_W) * 100}%`,
+                    top: `${(t.y / PAGE_H) * 100}%`,
+                    fontFamily: t.font,
+                    fontSize: `${(t.size / PAGE_W) * 100}vw`,
+                    color: t.color,
+                    whiteSpace: "pre-wrap",
+                    maxWidth: "80%",
+                    lineHeight: 1.3,
+                    cursor: "default",
+                    userSelect: "none",
+                  }}
+                >
+                  {t.text}
+                </div>
+              ))}
+          </div>
+
+          <div style={s.pageNav}>
+            <button style={s.navBtn} onClick={() => goPage(-1)} disabled={pageIdx === 0}>
+              <ChevronLeft size={18} />
+            </button>
+            <button style={s.navBtn} onClick={addPage}>
+              <Plus size={16} /> Página
+            </button>
+            <button style={s.navBtn} onClick={() => goPage(1)} disabled={pageIdx === notebook.pages.length - 1}>
+              <ChevronRight size={18} />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {convertOpen && (
+        <div style={s.modalOverlay} onClick={() => setConvertOpen(false)}>
+          <div style={s.convertModal} onClick={(e) => e.stopPropagation()}>
+            <div style={s.convertHeader}>
+              <h3 style={s.modalTitle}>Convertir a texto</h3>
+              <button style={s.iconBtnGhost} onClick={() => setConvertOpen(false)}>
+                <X size={18} />
+              </button>
+            </div>
+
+            {converting ? (
+              <div style={s.convertLoading}>
+                <Loader2 size={24} style={{ animation: "spin 1s linear infinite" }} />
+                <span>Leyendo tu letra…</span>
+              </div>
+            ) : (
+              <>
+                <textarea
+                  style={s.transcriptArea}
+                  value={transcript}
+                  onChange={(e) => setTranscript(e.target.value)}
+                  rows={6}
+                />
+                <div style={s.fontLabel}>Elige una fuente</div>
+                <div style={s.fontGrid}>
+                  {OUTPUT_FONTS.map((f) => (
+                    <button
+                      key={f.id}
+                      onClick={() => setSelectedFont(f)}
+                      style={{
+                        ...s.fontOption,
+                        borderColor: selectedFont.id === f.id ? "#3448C5" : "#3a3d49",
+                        background: selectedFont.id === f.id ? "#262a3d" : "#20222b",
+                      }}
+                    >
+                      <span style={{ fontFamily: f.family, fontSize: 20, color: "#EDEDF2" }}>
+                        {transcript ? transcript.slice(0, 18) : "Ejemplo"}
+                      </span>
+                      <span style={s.fontOptionLabel}>
+                        {selectedFont.id === f.id && <Check size={12} />} {f.label}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                <div style={s.modalActions}>
+                  <button style={s.modalBtnGhost} onClick={() => setConvertOpen(false)}>
+                    Cancelar
+                  </button>
+                  <button style={s.modalBtnPrimary} onClick={insertTextElement}>
+                    Añadir a la página
+                  </button>
+                </div>
+              </>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ToolButton({ active, onClick, icon, label }) {
+  return (
+    <button
+      onClick={onClick}
+      title={label}
+      style={{
+        ...s.toolBtn,
+        background: active ? "#3448C5" : "transparent",
+        color: active ? "#fff" : "#C7C9D4",
+      }}
+    >
+      {icon}
+    </button>
+  );
+}
+
+/* =========================================================
+   STYLES
+========================================================= */
+const fontFace = `
+  @import url('https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,500;8..60,600&family=Inter:wght@400;500;600&display=swap');
+`;
+
+const s = {
+  loadingScreen: {
+    height: "100vh",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    background: "#1B1D24",
+    color: "#EDEDF2",
+  },
+  libraryRoot: {
+    minHeight: "100vh",
+    background: "#1B1D24",
+    color: "#EDEDF2",
+    fontFamily: "'Inter', system-ui, sans-serif",
+    padding: "28px 20px 60px",
+  },
+  libHeader: {
+    display: "flex",
+    justifyContent: "space-between",
+    alignItems: "flex-end",
+    marginBottom: 28,
+    gap: 12,
+    flexWrap: "wrap",
+  },
+  libEyebrow: {
+    fontSize: 11,
+    letterSpacing: "0.18em",
+    color: "#7C7F8C",
+    fontWeight: 600,
+    marginBottom: 6,
+  },
+  libTitle: {
+    fontFamily: "'Source Serif 4', Georgia, serif",
+    fontSize: 32,
+    fontWeight: 600,
+    margin: 0,
+  },
+  newBtn: {
+    display: "flex",
+    alignItems: "center",
+    gap: 8,
+    background: "#3448C5",
+    color: "#fff",
+    border: "none",
+    borderRadius: 10,
+    padding: "11px 16px",
+    fontSize: 14,
+    fontWeight: 600,
+    cursor: "pointer",
+  },
+  emptyState: {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: 14,
+    marginTop: 80,
+    textAlign: "center",
+  },
+  emptyText: { color: "#9799A6", maxWidth: 320, fontSize: 14.5, lineHeight: 1.5 },
+  grid: {
+    display: "grid",
+    gridTemplateColumns: "repeat(auto-fill, minmax(160px, 1fr))",
+    gap: 18,
+  },
+  card: {
+    position: "relative",
+    cursor: "pointer",
+    display: "flex",
+    flexDirection: "column",
+    gap: 8,
+  },
+  cardCover: {
+    position: "relative",
+    background: "#FBF8F2",
+    borderRadius: 8,
+    aspectRatio: "3/4",
+    overflow: "hidden",
+    boxShadow: "0 6px 16px rgba(0,0,0,0.35)",
+  },
+  coverSpine: { position: "absolute", left: 0, top: 0, bottom: 0, width: 8, background: "#3448C5" },
+  coverLines: { position: "absolute", left: 26, top: 30, right: 16, display: "flex", flexDirection: "column", gap: 12 },
+  coverLine: { height: 2, background: "#E4E0D3", borderRadius: 1 },
+  cardMeta: { padding: "0 2px" },
+  cardName: { fontSize: 14, fontWeight: 600, marginBottom: 2 },
+  cardSub: { fontSize: 12, color: "#8A8C99" },
+  cardDelete: {
+    position: "absolute",
+    top: 8,
+    right: 8,
+    background: "rgba(20,20,26,0.55)",
+    border: "none",
+    borderRadius: 7,
+    width: 28,
+    height: 28,
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    color: "#EDEDF2",
+    cursor: "pointer",
+  },
+  modalOverlay: {
+    position: "fixed",
+    inset: 0,
+    background: "rgba(10,10,14,0.6)",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    zIndex: 50,
+    padding: 16,
+  },
+  modalCard: {
+    background: "#20222B",
+    borderRadius: 14,
+    padding: 22,
+    width: 320,
+    color: "#EDEDF2",
+    fontFamily: "'Inter', system-ui, sans-serif",
+  },
+  modalTitle: { margin: 0, fontSize: 16, fontWeight: 600 },
+  modalBody: { color: "#9799A6", fontSize: 13.5, margin: "10px 0 18px" },
+  modalActions: { display: "flex", justifyContent: "flex-end", gap: 10, marginTop: 16 },
+  modalBtnGhost: {
+    background: "transparent",
+    border: "1px solid #3A3D49",
+    color: "#C7C9D4",
+    borderRadius: 8,
+    padding: "9px 14px",
+    fontSize: 13.5,
+    cursor: "pointer",
+  },
+  modalBtnDanger: {
+    background: "#B23A48",
+    border: "none",
+    color: "#fff",
+    borderRadius: 8,
+    padding: "9px 14px",
+    fontSize: 13.5,
+    cursor: "pointer",
+    fontWeight: 600,
+  },
+  modalBtnPrimary: {
+    background: "#3448C5",
+    border: "none",
+    color: "#fff",
+    borderRadius: 8,
+    padding: "9px 16px",
+    fontSize: 13.5,
+    cursor: "pointer",
+    fontWeight: 600,
+  },
+
+  /* editor */
+  editorRoot: {
+    height: "100vh",
+    display: "flex",
+    flexDirection: "column",
+    background: "#15161B",
+    fontFamily: "'Inter', system-ui, sans-serif",
+    color: "#EDEDF2",
+  },
+  topBar: {
+    display: "flex",
+    alignItems: "center",
+    gap: 12,
+    padding: "10px 14px",
+    borderBottom: "1px solid #26282F",
+    flexShrink: 0,
+  },
+  iconBtn: {
+    background: "transparent",
+    border: "none",
+    color: "#C7C9D4",
+    cursor: "pointer",
+    display: "flex",
+    padding: 6,
+  },
+  iconBtnGhost: { background: "transparent", border: "none", color: "#9799A6", cursor: "pointer" },
+  notebookName: { fontSize: 14.5, fontWeight: 600, cursor: "text", flex: 1 },
+  nameInput: {
+    fontSize: 14.5,
+    fontWeight: 600,
+    flex: 1,
+    background: "#20222B",
+    border: "1px solid #3448C5",
+    borderRadius: 6,
+    color: "#EDEDF2",
+    padding: "3px 8px",
+  },
+  topBarRight: { display: "flex", alignItems: "center", gap: 10 },
+  savingTag: { fontSize: 11.5, color: "#7C7F8C" },
+  pageTag: { fontSize: 11.5, color: "#7C7F8C", background: "#20222B", padding: "4px 9px", borderRadius: 20 },
+
+  workspace: { flex: 1, display: "flex", minHeight: 0 },
+  toolbar: {
+    width: 56,
+    background: "#1B1D24",
+    borderRight: "1px solid #26282F",
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: 6,
+    padding: "12px 0",
+    flexShrink: 0,
+  },
+  toolBtn: {
+    width: 38,
+    height: 38,
+    borderRadius: 10,
+    border: "none",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    cursor: "pointer",
+  },
+  toolDivider: { width: 28, height: 1, background: "#2C2F38", margin: "4px 0" },
+  colorRow: { display: "flex", flexDirection: "column", gap: 8 },
+  colorDot: { width: 20, height: 20, borderRadius: "50%", border: "none", cursor: "pointer" },
+  sizeRow: { display: "flex", flexDirection: "column", gap: 6 },
+  sizeBtn: {
+    width: 30,
+    height: 22,
+    borderRadius: 6,
+    border: "none",
+    display: "flex",
+    alignItems: "center",
+    justifyContent: "center",
+    cursor: "pointer",
+  },
+  convertBtn: {
+    background: "linear-gradient(135deg, #D98E3B, #C97328)",
+    border: "none",
+    color: "#1B1D24",
+    borderRadius: 10,
+    width: 40,
+    height: 64,
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 4,
+    fontSize: 9,
+    fontWeight: 700,
+    cursor: "pointer",
+    writingMode: "vertical-rl",
+    padding: "8px 0",
+  },
+
+  canvasArea: {
+    flex: 1,
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    justifyContent: "center",
+    padding: 16,
+    minWidth: 0,
+    minHeight: 0,
+    gap: 10,
+  },
+  pageWrap: {
+    position: "relative",
+    background: "#FBF8F2",
+    boxShadow: "0 10px 40px rgba(0,0,0,0.5)",
+    borderRadius: 4,
+    maxHeight: "calc(100vh - 130px)",
+    maxWidth: "100%",
+    aspectRatio: `${PAGE_W}/${PAGE_H}`,
+  },
+  canvas: {
+    width: "100%",
+    height: "100%",
+    display: "block",
+    touchAction: "none",
+    borderRadius: 4,
+  },
+  pageNav: { display: "flex", alignItems: "center", gap: 8 },
+  navBtn: {
+    display: "flex",
+    alignItems: "center",
+    gap: 4,
+    background: "#20222B",
+    border: "1px solid #2C2F38",
+    color: "#C7C9D4",
+    borderRadius: 8,
+    padding: "7px 12px",
+    fontSize: 12.5,
+    cursor: "pointer",
+  },
+
+  convertModal: {
+    background: "#191A20",
+    borderRadius: 14,
+    padding: 20,
+    width: 420,
+    maxWidth: "92vw",
+    color: "#EDEDF2",
+  },
+  convertHeader: { display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 },
+  convertLoading: {
+    display: "flex",
+    flexDirection: "column",
+    alignItems: "center",
+    gap: 10,
+    padding: "36px 0",
+    color: "#9799A6",
+    fontSize: 13.5,
+  },
+  transcriptArea: {
+    width: "100%",
+    background: "#20222B",
+    border: "1px solid #2C2F38",
+    borderRadius: 8,
+    color: "#EDEDF2",
+    padding: 10,
+    fontSize: 13.5,
+    fontFamily: "'Inter', system-ui, sans-serif",
+    resize: "vertical",
+    boxSizing: "border-box",
+  },
+  fontLabel: { fontSize: 12, color: "#9799A6", margin: "14px 0 8px" },
+  fontGrid: { display: "grid", gridTemplateColumns: "1fr 1fr", gap: 8 },
+  fontOption: {
+    border: "1px solid #3a3d49",
+    borderRadius: 9,
+    padding: "10px 10px",
+    display: "flex",
+    flexDirection: "column",
+    gap: 4,
+    cursor: "pointer",
+    textAlign: "left",
+    overflow: "hidden",
+  },
+  fontOptionLabel: { fontSize: 11, color: "#9799A6", display: "flex", alignItems: "center", gap: 4 },
+};
